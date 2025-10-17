@@ -1,0 +1,238 @@
+# Caddyfile for Production Deployment
+# Use this for production with a real domain name
+
+# Global options
+{
+	email admin@yourdomain.com  # Change this to your email
+	
+	# Production optimizations
+	servers {
+		protocol {
+			experimental_http3
+		}
+		timeouts {
+			read_body 30s
+			read_header 30s
+			write 5m
+			idle 2m
+		}
+	}
+}
+
+# Main API domain
+agents.yourdomain.com {  # Change to your actual domain
+	
+	# Enhanced logging for production
+	log {
+		output file /var/log/caddy/access.log {
+			roll_size 100mb
+			roll_keep 10
+			roll_keep_for 2160h  # 90 days
+		}
+		format json
+		level INFO
+	}
+
+	# Production security headers
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Frame-Options "DENY"
+		X-Content-Type-Options "nosniff"
+		X-XSS-Protection "1; mode=block"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'"
+		Permissions-Policy "geolocation=(), microphone=(), camera=()"
+		-Server
+		-X-Powered-By
+	}
+
+	# Aggressive rate limiting for production
+	rate_limit {
+		# General API rate limit per IP
+		zone api_ip {
+			key {remote_host}
+			events 50
+			window 1m
+		}
+		
+		# Authenticated requests (by API key)
+		zone api_auth {
+			key {header.Authorization}
+			events 100
+			window 1m
+		}
+		
+		# Task creation - most expensive operation
+		zone task_creation {
+			key {header.Authorization}
+			events 10
+			window 1m
+		}
+	}
+
+	# Health check (no auth, no rate limit)
+	handle /health {
+		reverse_proxy agent-coordinator:8000 {
+			health_uri /health
+			health_interval 10s
+			health_timeout 5s
+			fail_duration 30s
+		}
+	}
+
+	# Task creation - Heavily rate limited
+	handle /api/v1/tasks {
+		invoke task_creation
+		reverse_proxy agent-coordinator:8000 {
+			timeout 5m
+			
+			# Multiple backend support for high availability
+			# Add more instances as needed:
+			# to agent-coordinator-2:8000
+			# to agent-coordinator-3:8000
+			
+			lb_policy least_conn
+			lb_try_duration 10s
+			lb_try_interval 2s
+			
+			health_uri /health
+			health_interval 10s
+			health_timeout 5s
+			health_status 200
+			
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Forwarded-Host {host}
+		}
+	}
+
+	# Other API endpoints
+	handle /api/* {
+		invoke api_auth
+		reverse_proxy agent-coordinator:8000 {
+			timeout 2m
+			
+			lb_policy round_robin
+			
+			health_uri /health
+			health_interval 30s
+			health_timeout 5s
+			
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Forwarded-Host {host}
+		}
+	}
+
+	# WebSocket support for real-time task updates
+	@websockets {
+		header Connection *Upgrade*
+		header Upgrade websocket
+	}
+	handle @websockets {
+		reverse_proxy agent-coordinator:8000 {
+			timeout 0
+		}
+	}
+
+	# API Documentation
+	handle /docs* {
+		reverse_proxy agent-coordinator:8000
+	}
+
+	handle /redoc* {
+		reverse_proxy agent-coordinator:8000
+	}
+
+	handle /openapi.json {
+		reverse_proxy agent-coordinator:8000
+	}
+
+	# Metrics endpoint - Protected with basic auth
+	handle /metrics {
+		basicauth {
+			# Generate hash: caddy hash-password
+			# admin $2a$14$YOUR_BCRYPT_HASH_HERE
+		}
+		
+		reverse_proxy agent-coordinator:8000
+	}
+
+	# Root - Redirect to docs
+	handle {
+		redir /docs permanent
+	}
+
+	# Custom error pages
+	handle_errors {
+		@5xx expression `{err.status_code} >= 500`
+		handle @5xx {
+			respond "Service temporarily unavailable. Please try again." 503
+		}
+		
+		@4xx expression `{err.status_code} >= 400 && {err.status_code} < 500`
+		handle @4xx {
+			respond "Request error: {err.status_code}" {err.status_code}
+		}
+		
+		respond "{err.status_code} {err.status_text}"
+	}
+}
+
+# Monitoring dashboard (optional)
+monitoring.yourdomain.com {
+	# Basic auth for monitoring
+	basicauth {
+		# admin $2a$14$YOUR_BCRYPT_HASH_HERE
+	}
+	
+	# Grafana
+	handle /grafana* {
+		reverse_proxy grafana:3000
+	}
+	
+	# Prometheus
+	handle /prometheus* {
+		reverse_proxy prometheus:9090
+	}
+	
+	# Default to Grafana
+	handle {
+		redir /grafana permanent
+	}
+}
+
+# n8n workflow automation (if hosted together)
+n8n.yourdomain.com {
+	# Optional basic auth
+	# basicauth {
+	#     admin $2a$14$YOUR_BCRYPT_HASH_HERE
+	# }
+	
+	reverse_proxy n8n:5678 {
+		# WebSocket support for n8n
+		transport http {
+			versions h2c 1.1
+		}
+		
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-Host {host}
+	}
+}
+
+# Status page (optional)
+status.yourdomain.com {
+	root * /srv/status
+	file_server
+	
+	# Simple status check
+	handle /api/status {
+		respond `{"status":"operational","timestamp":"{{now}}"}` 200 {
+			header Content-Type application/json
+		}
+	}
+}
